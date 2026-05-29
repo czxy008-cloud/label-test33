@@ -6,6 +6,7 @@ from app.database import get_db
 from app.schemas.schemas import (
     DailyRecordCreate,
     DailyRecordOut,
+    DailyRecordOutWithAlerts,
     ExerciseCreate,
     ExerciseOut,
 )
@@ -14,6 +15,7 @@ from app.services.health_service import (
     create_daily_record,
     batch_import_csv,
     get_daily_records,
+    get_daily_records_with_alerts,
     create_exercise,
     get_exercises,
 )
@@ -40,17 +42,18 @@ def import_csv_records(
     return batch_import_csv(db, current_user, file)
 
 
-@router.get("/daily-record", response_model=List[DailyRecordOut], summary="查询体征记录")
+@router.get("/daily-record", response_model=List[DailyRecordOutWithAlerts], summary="查询体征记录(含目标告警高亮)")
 def list_daily_records(
     start_date: Optional[datetime] = Query(None, description="开始日期"),
     end_date: Optional[datetime] = Query(None, description="结束日期"),
     abnormal_only: bool = Query(False, description="仅显示异常记录"),
+    alert_only: bool = Query(False, description="仅显示有目标告警的记录"),
     skip: int = Query(0, ge=0),
     limit: int = Query(100, ge=1, le=500),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    return get_daily_records(db, current_user, start_date, end_date, abnormal_only, skip, limit)
+    return get_daily_records_with_alerts(db, current_user, start_date, end_date, abnormal_only, alert_only, skip, limit)
 
 
 @router.post("/exercise", response_model=ExerciseOut, summary="录入运动记录")

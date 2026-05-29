@@ -1,12 +1,17 @@
 import csv
 import io
 from datetime import datetime
-from typing import List, Optional
+from typing import List, Optional, Tuple
 from sqlalchemy.orm import Session
 from fastapi import UploadFile, HTTPException, status
 from app.models import User, DailyRecord, Exercise
-from app.schemas.schemas import DailyRecordCreate, ExerciseCreate
+from app.schemas.schemas import DailyRecordCreate, ExerciseCreate, DailyRecordOutWithAlerts
 from app.utils.anomaly import check_anomaly
+from app.services.health_goal_service import (
+    get_active_health_goal,
+    check_and_create_alerts,
+    get_record_alerts,
+)
 
 
 def create_daily_record(db: Session, user: User, record_in: DailyRecordCreate) -> DailyRecord:
@@ -29,6 +34,11 @@ def create_daily_record(db: Session, user: User, record_in: DailyRecordCreate) -
     db.add(record)
     db.commit()
     db.refresh(record)
+
+    goal = get_active_health_goal(db, user)
+    if goal:
+        check_and_create_alerts(db, user, goal, record_in.record_date)
+
     return record
 
 
@@ -87,6 +97,11 @@ def batch_import_csv(db: Session, user: User, file: UploadFile) -> dict:
             errors.append(f"第{row_num}行：{str(e)}")
 
     db.commit()
+
+    goal = get_active_health_goal(db, user)
+    if goal and success_count > 0:
+        check_and_create_alerts(db, user, goal)
+
     return {
         "success_count": success_count,
         "fail_count": fail_count,
@@ -128,8 +143,46 @@ def get_daily_records(
         query = query.filter(DailyRecord.record_date <= end_date)
     if abnormal_only:
         query = query.filter(DailyRecord.is_abnormal == True)
-    query = query.order_by(DailyRecord.record_date.desc()).offset(skip).limit(limit)
+    query = query.order_by(DailyRecord.record_date.desc()).offset(skip)
+    if limit > 0:
+        query = query.limit(limit)
     return query.all()
+
+
+def get_daily_records_with_alerts(
+    db: Session,
+    user: User,
+    start_date: Optional[datetime] = None,
+    end_date: Optional[datetime] = None,
+    abnormal_only: bool = False,
+    alert_only: bool = False,
+    skip: int = 0,
+    limit: int = 100,
+) -> List[DailyRecordOutWithAlerts]:
+    all_records = get_daily_records(db, user, start_date, end_date, abnormal_only, skip=0, limit=0)
+
+    result = []
+    for record in all_records:
+        has_alert, alert_messages = get_record_alerts(db, user, record)
+        record_out = DailyRecordOutWithAlerts(
+            id=record.id,
+            user_id=record.user_id,
+            record_date=record.record_date,
+            weight=record.weight,
+            systolic=record.systolic,
+            diastolic=record.diastolic,
+            blood_sugar=record.blood_sugar,
+            is_abnormal=record.is_abnormal,
+            abnormal_notes=record.abnormal_notes,
+            has_alert=has_alert,
+            alert_messages=alert_messages,
+        )
+        result.append(record_out)
+
+    if alert_only:
+        result = [r for r in result if r.has_alert]
+
+    return result[skip : skip + limit]
 
 
 def create_exercise(db: Session, user: User, exercise_in: ExerciseCreate) -> Exercise:
