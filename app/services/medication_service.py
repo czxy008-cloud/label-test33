@@ -83,20 +83,31 @@ def update_medication(
     
     update_data = medication_in.model_dump(exclude_unset=True)
     
+    changing_is_long_term = "is_long_term" in update_data
     new_is_long_term = update_data.get("is_long_term", medication.is_long_term)
+    
+    if changing_is_long_term:
+        if not new_is_long_term:
+            if "end_date" not in update_data:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="改为非长期用药时必须同时填写结束日期",
+                )
+            if update_data.get("end_date") is None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="非长期用药必须设置结束日期",
+                )
+        else:
+            if "end_date" in update_data and update_data.get("end_date") is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="长期用药无需设置结束日期",
+                )
+    
     new_end_date = update_data.get("end_date", medication.end_date)
     new_start_date = update_data.get("start_date", medication.start_date)
     
-    if not new_is_long_term and new_end_date is None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="非长期用药必须设置结束日期",
-        )
-    if new_is_long_term and new_end_date is not None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="长期用药无需设置结束日期",
-        )
     if new_end_date and new_start_date and new_end_date <= new_start_date:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -183,26 +194,73 @@ def get_check_ins(
     return query.order_by(MedicationCheckIn.check_in_date.desc()).offset(skip).limit(limit).all()
 
 
+def get_weekly_medication_days(start_weekday: int, frequency_value: int) -> List[int]:
+    if frequency_value == 1:
+        return [start_weekday]
+    elif frequency_value == 2:
+        return [start_weekday, (start_weekday + 3) % 7]
+    elif frequency_value == 3:
+        return [start_weekday, (start_weekday + 2) % 7, (start_weekday + 4) % 7]
+    elif frequency_value == 4:
+        return [start_weekday, (start_weekday + 1) % 7, (start_weekday + 3) % 7, (start_weekday + 5) % 7]
+    elif frequency_value == 5:
+        return [start_weekday, (start_weekday + 1) % 7, (start_weekday + 2) % 7, (start_weekday + 4) % 7, (start_weekday + 5) % 7]
+    elif frequency_value == 6:
+        return [d for d in range(7) if d != (start_weekday + 3) % 7]
+    else:
+        return list(range(7))
+
+
+def should_take_on_date(medication: Medication, target_date: datetime) -> bool:
+    if medication.frequency_type == FrequencyType.DAILY:
+        return True
+    
+    med_start = medication.start_date.date()
+    target = target_date.date()
+    
+    if target < med_start:
+        return False
+    
+    if not medication.is_long_term and medication.end_date:
+        if target > medication.end_date.date():
+            return False
+    
+    start_weekday = medication.start_date.weekday()
+    target_weekday = target_date.weekday()
+    medication_days = get_weekly_medication_days(start_weekday, medication.frequency_value)
+    
+    return target_weekday in medication_days
+
+
 def calculate_planned_days(
     medication: Medication, query_start: datetime, query_end: datetime
 ) -> int:
-    med_start = max(medication.start_date.date(), query_start.date())
+    med_start_date = medication.start_date.date()
     if medication.is_long_term:
-        med_end = query_end.date()
+        med_end_date = query_end.date()
     else:
-        med_end = min(medication.end_date.date(), query_end.date()) if medication.end_date else query_end.date()
+        med_end_date = medication.end_date.date() if medication.end_date else query_end.date()
     
-    if med_start > med_end:
+    period_start = max(med_start_date, query_start.date())
+    period_end = min(med_end_date, query_end.date())
+    
+    if period_start > period_end:
         return 0
     
-    total_days = (med_end - med_start).days + 1
-    
     if medication.frequency_type == FrequencyType.DAILY:
-        return total_days
-    else:
-        weeks = total_days // 7
-        remaining_days = total_days % 7
-        return weeks * medication.frequency_value + min(remaining_days, medication.frequency_value)
+        return (period_end - period_start).days + 1
+    
+    start_weekday = medication.start_date.weekday()
+    medication_days = get_weekly_medication_days(start_weekday, medication.frequency_value)
+    
+    count = 0
+    current = period_start
+    while current <= period_end:
+        if current.weekday() in medication_days:
+            count += 1
+        current += timedelta(days=1)
+    
+    return count
 
 
 def calculate_compliance(
@@ -339,32 +397,26 @@ def get_medication_reminders(db: Session, user: User, target_date: datetime) -> 
     
     reminders = []
     for med in active_medications:
-        weekday = target_date.weekday()
+        if not should_take_on_date(med, target_date):
+            continue
         
-        should_take_today = False
-        if med.frequency_type == FrequencyType.DAILY:
-            should_take_today = True
-        else:
-            should_take_today = weekday < med.frequency_value
+        check_in = db.query(MedicationCheckIn).filter(
+            and_(
+                MedicationCheckIn.medication_id == med.id,
+                MedicationCheckIn.user_id == user.id,
+                func.date(MedicationCheckIn.check_in_date) == target_date.date(),
+                MedicationCheckIn.is_taken == True,
+            )
+        ).first()
         
-        if should_take_today:
-            check_in = db.query(MedicationCheckIn).filter(
-                and_(
-                    MedicationCheckIn.medication_id == med.id,
-                    MedicationCheckIn.user_id == user.id,
-                    func.date(MedicationCheckIn.check_in_date) == target_date.date(),
-                    MedicationCheckIn.is_taken == True,
-                )
-            ).first()
-            
-            reminders.append({
-                "medication_id": med.id,
-                "medication_name": med.name,
-                "dosage": med.dosage,
-                "frequency_type": med.frequency_type,
-                "frequency_value": med.frequency_value,
-                "is_checked_in": check_in is not None,
-                "last_check_in_time": check_in.actual_taken_time if check_in else None,
-            })
+        reminders.append({
+            "medication_id": med.id,
+            "medication_name": med.name,
+            "dosage": med.dosage,
+            "frequency_type": med.frequency_type,
+            "frequency_value": med.frequency_value,
+            "is_checked_in": check_in is not None,
+            "last_check_in_time": check_in.actual_taken_time if check_in else None,
+        })
     
     return reminders

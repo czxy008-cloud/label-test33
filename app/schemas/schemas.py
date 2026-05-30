@@ -265,13 +265,18 @@ class MedicationUpdate(BaseModel):
 
     @model_validator(mode="after")
     def validate_update_dates(self):
-        if self.is_long_term is not None:
-            if self.is_long_term and self.end_date is not None:
-                raise ValueError("长期用药无需设置结束日期")
-            if not self.is_long_term and "end_date" not in self.model_fields_set:
-                raise ValueError("改为非长期用药时必须同时填写结束日期")
-            if not self.is_long_term and self.end_date is None:
-                raise ValueError("非长期用药必须设置结束日期")
+        changing_is_long_term = "is_long_term" in self.model_fields_set
+        
+        if changing_is_long_term:
+            if self.is_long_term:
+                if "end_date" in self.model_fields_set and self.end_date is not None:
+                    raise ValueError("长期用药无需设置结束日期")
+            else:
+                if "end_date" not in self.model_fields_set:
+                    raise ValueError("改为非长期用药时必须同时填写结束日期")
+                if self.end_date is None:
+                    raise ValueError("非长期用药必须设置结束日期")
+        
         if self.end_date is not None and self.start_date is not None:
             if self.end_date <= self.start_date:
                 raise ValueError("结束日期必须晚于开始日期")
